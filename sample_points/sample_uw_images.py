@@ -5,6 +5,7 @@ from rasterio.windows import from_bounds
 import os
 import numpy as np
 import imageio.v3 as iio
+from time import time
 
 
 def sample_images(
