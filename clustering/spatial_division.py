@@ -7,46 +7,59 @@ from scipy import ndimage
 
 
 def merge_by_center(labeled, n, threshold):
-    sizes = ndimage.sum(1, labeled, range(n + 1))
+    if n <= 0:
+        return labeled.copy()
+
+    sizes = ndimage.sum(np.ones_like(labeled, dtype=np.int64), labeled, range(n + 1))
 
     is_large = sizes >= threshold
     is_large[0] = True
 
-    large_labeled = np.where(is_large[labeled], labeled, 0)
+    max_label = int(np.argmax(sizes[1:])) + 1
+    is_large[max_label] = True
 
+    large_labeled = np.where(is_large[labeled], labeled, 0)
     _, indices = ndimage.distance_transform_edt(large_labeled == 0, return_indices=True)
     territory_map = large_labeled[tuple(indices)]
 
     weights = np.ones_like(labeled, dtype=np.float64)
-
     centers = ndimage.center_of_mass(weights, labeled, range(1, n + 1))
 
     map_array = np.arange(n + 1)
+    h, w = labeled.shape
 
     for i, center in enumerate(centers):
         label_id = i + 1
-
+        if is_large[label_id]:
+            continue
         if np.any(np.isnan(center)):
             continue
 
-        if not is_large[label_id]:
-            cy, cx = map(int, center)
-
-            try:
-                map_array[label_id] = territory_map[cy, cx]
-            except IndexError:
-                pass
-
+        cy, cx = map(int, np.round(center))
+        if 0 <= cy < h and 0 <= cx < w:
+            target = territory_map[cy, cx]
+            if target > 0:
+                map_array[label_id] = target
     return map_array[labeled]
 
 
-def divide_clusters_spatial(array, merge_threshold, nodata=None):
+def geo_to_image_coords(points, transform):
+    inv = ~transform
+    xs, ys = points[:, 0], points[:, 1]
+
+    cols, rows = inv * (xs, ys)
+    pts_img = np.vstack([cols, rows]).T
+    return pts_img
+
+
+def divide_clusters_spatial(array, merge_threshold, nodata=None, transform=None):
     results = []
     cluster_ids = np.unique(array)
     if nodata is not None:
         cluster_ids = cluster_ids[cluster_ids != nodata]
 
     for cid in cluster_ids:
+        print(f"cluster: {str(cid)}")
         mask = array == cid
         if not np.any(mask):
             continue
@@ -59,33 +72,41 @@ def divide_clusters_spatial(array, merge_threshold, nodata=None):
 
         for label_id in unique_labels:
             current_mask = new_labeled == label_id
+            area = np.sum(current_mask)
+            print(f"Label {label_id}: Area {area} px")
+
             results.append(current_mask)
 
     return results
 
 
 def merge_channels_with_unique_ids(masks, nodata):
-    C, H, W = masks.shape
+    masks = np.asarray(masks)
+    if masks.size == 0:
+        raise ValueError("no valid cluster mask")
 
+    C, H, W = masks.shape
     temp_merged = np.zeros((H, W), dtype=np.int64)
-    offset_base = masks.max() + 1
+    offset_base = int(masks.max()) + 1
 
     for ch in range(C):
         current_mask = masks[ch]
         active_pixels = current_mask > 0
-        temp_merged[active_pixels] = current_mask[active_pixels] + (ch * offset_base)
+        temp_merged[active_pixels] = current_mask[active_pixels].astype(np.int64) + (
+            ch * offset_base
+        )
 
     _, indices = np.unique(temp_merged, return_inverse=True)
     sequential_mask = indices.reshape((H, W))
 
-    final_dtype = np.int32
-    if isinstance(nodata, float):
-        final_dtype = np.float32
+    fill_value = 0 if nodata is None else nodata
+    final_dtype = (
+        np.float32 if isinstance(fill_value, (float, np.floating)) else np.int32
+    )
 
-    final_result = np.full((H, W), nodata, dtype=final_dtype)
-
+    final_result = np.full((H, W), fill_value, dtype=final_dtype)
     valid_pixels = sequential_mask > 0
-    final_result[valid_pixels] = sequential_mask[valid_pixels]
+    final_result[valid_pixels] = sequential_mask[valid_pixels].astype(final_dtype)
 
     return final_result
 
@@ -107,15 +128,18 @@ if __name__ == "__main__":
     parser.add_argument("-input_raster_path")
     parser.add_argument("--output_raster_path", default="")
     parser.add_argument("--min_area_ratio", type=float, default=0.01)
+    parser.add_argument("--disable_preview", action="store_true")
 
     args = parser.parse_args()
 
     input_raster_path = args.input_raster_path
     output_raster_path = args.output_raster_path
     min_area_ratio = args.min_area_ratio
+    disable_preview = args.disable_preview
 
     with rasterio.open(input_raster_path) as src:
         arr = src.read(1)
+        transform = src.transform
         nodata = src.nodata
         crs = src.crs
         profile = src.profile
@@ -132,9 +156,12 @@ if __name__ == "__main__":
         arr,
         merge_threshold,
         nodata,
+        transform,
     )
     merged_mask = merge_channels_with_unique_ids(np.array(results), nodata)
-    preview(valid_mask, merged_mask, title="Divided clusters")
+
+    if not disable_preview:
+        preview(valid_mask, merged_mask, title=f"Divided clusters")
 
     if output_raster_path != "":
         profile.update(

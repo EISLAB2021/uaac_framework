@@ -1,4 +1,5 @@
 import argparse
+from datetime import datetime
 import rasterio
 import numpy as np
 from sklearn.cluster import KMeans
@@ -11,15 +12,16 @@ from PIL import Image
 
 def reduce_image(im, resize_ratio):
     image_pil = Image.fromarray(im)
-    width, height = image_pil.size
 
+    width, height = image_pil.size
     resized_image = image_pil.resize(
         (width // resize_ratio, height // resize_ratio),
         resample=Image.Resampling.BILINEAR,
     )
 
     im = np.array(resized_image)
-    return im
+
+    return width, height, im
 
 
 def kmeans_segmentation(
@@ -27,14 +29,23 @@ def kmeans_segmentation(
     k: int,
     gaussian_sigma: float,
     clip_limit: float,
-    show_preprocessed: int,
+    show_blurred: int,
+    spatial_weight: float,
+    save_raster: int,
     resize_ratio: int,
+    use_hist_equalize: int,
+    seed: int,
+    save_path: str,
+    not_show_result: bool,
 ):
     k = int(k)
+    seed = int(seed)
 
     with rasterio.open(image_path) as src:
-        image = src.read()  # (C, H, W)
+        image = src.read()
         profile = src.profile
+        transform = src.transform
+        crs = src.crs
 
     image = np.moveaxis(image, 0, -1)
 
@@ -43,37 +54,56 @@ def kmeans_segmentation(
     elif image.shape[2] == 1:
         image = np.repeat(image, 3, axis=2)
 
-    image = reduce_image(image, resize_ratio)
+    width, height, image = reduce_image(image, resize_ratio)
 
-    clahe_image = exposure.equalize_adapthist(image, clip_limit=clip_limit)
-    clahe_blurred_image = gaussian(clahe_image, sigma=gaussian_sigma, channel_axis=-1)
-    preprocessed_image = img_as_float(clahe_blurred_image)
+    clahe = (
+        exposure.equalize_adapthist(image, clip_limit=clip_limit)
+        if use_hist_equalize
+        else image
+    )
+    blurred = gaussian(clahe, sigma=gaussian_sigma, channel_axis=-1)
+    preprocessed_image = img_as_float(blurred)
 
-    if show_preprocessed:
+    if show_blurred:
         plt.imshow(preprocessed_image)
-        plt.title("Preprocessed Image")
+        plt.title("Blurred Image")
         plt.axis("off")
         plt.show()
 
     h, w, c = preprocessed_image.shape
     pixels = preprocessed_image.reshape(-1, c)
 
-    kmeans = KMeans(n_clusters=k, random_state=0, n_init=10)
-    labels = kmeans.fit_predict(pixels)
+    X, Y = np.meshgrid(np.arange(w), np.arange(h))
+    X = X / w
+    Y = Y / h
+    normalized_locations = np.stack([X.ravel(), Y.ravel()], axis=1)
+    weighted_locations = normalized_locations * spatial_weight
+
+    features = np.concatenate([pixels, weighted_locations], axis=1)
+
+    kmeans = KMeans(n_clusters=k, random_state=seed, n_init=10)
+    labels = kmeans.fit_predict(features)
 
     segmented = labels.reshape(h, w).astype(np.uint8)
 
-    plt.imshow(segmented, cmap="nipy_spectral")
-    plt.title(f"KMeans Clustering Result (k={k})")
-    plt.axis("off")
-    plt.show()
+    if not not_show_result:
+        plt.imshow(segmented, cmap="nipy_spectral")
+        plt.title(f"KMeans Clustering Result (k={k})")
+        plt.axis("off")
+        plt.show()
 
-    profile.update({"count": 1, "dtype": "uint8", "compress": "lzw"})
+    if save_raster:
+        profile.update({"count": 1, "dtype": "uint8", "compress": "lzw"})
 
-    output_path = f"segmented_output_kmeans_k_{k}.tif"
-    with rasterio.open(output_path, "w", **profile) as dst:
-        dst.write(segmented, 1)
-    print(f"clustering result saved: {output_path}")
+        now_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        output_path = (
+            f"segmented_output_kmeans_k_{k}_gaussian_sigma_{gaussian_sigma}_spatial_weight_{spatial_weight}_clip_{clip_limit}_{now_str}.tif"
+            if save_path == ""
+            else save_path
+        )
+        with rasterio.open(output_path, "w", **profile) as dst:
+            dst.write(segmented, 1)
+        print(f"saved: {output_path}")
 
 
 if __name__ == "__main__":
@@ -82,7 +112,7 @@ if __name__ == "__main__":
     parser.add_argument("--input")
     parser.add_argument(
         "--gaussian_sigma",
-        default=4.0,
+        default=1.0,
         type=float,
     )
     parser.add_argument(
@@ -90,14 +120,18 @@ if __name__ == "__main__":
         default=0.03,
         type=float,
     )
+    parser.add_argument("--use_hist_equalize", type=int, default=1)
+    parser.add_argument("--show_blurred", default=0, type=int, help="show_blurred flag")
     parser.add_argument(
-        "--show_preprocessed", default=0, type=int, help="show_preprocessed flag"
+        "--spatial_weight",
+        default=0.0,
+        type=float,
     )
-    parser.add_argument(
-        "--resize_ratio",
-        default=5,
-        type=int,
-    )
+    parser.add_argument("--save_raster", default=0, type=int, help="save_raster flag")
+    parser.add_argument("--resize_ratio", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--save_path", type=str, default="")
+    parser.add_argument("--not_show_result", action="store_true", default=False)
 
     args = parser.parse_args()
 
@@ -106,6 +140,12 @@ if __name__ == "__main__":
         args.k,
         args.gaussian_sigma,
         args.clip_limit,
-        args.show_preprocessed,
+        args.show_blurred,
+        args.spatial_weight,
+        args.save_raster,
         args.resize_ratio,
+        args.use_hist_equalize,
+        args.seed,
+        args.save_path,
+        args.not_show_result,
     )
