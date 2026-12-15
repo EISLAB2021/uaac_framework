@@ -61,7 +61,7 @@ def proportion_by_cluster(
         if coverage_output_csv != "":
             coverage_df[[f"{str(c)}_coverage" for c in range(CLASS_NUM)]].sum(
                 axis=0
-            ).to_csv(coverage_output_csv, index=False)
+            ).to_frame().T.to_csv(coverage_output_csv, index=False)
 
 
 if __name__ == "__main__":
